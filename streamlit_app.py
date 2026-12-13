@@ -22,6 +22,7 @@ import streamlit as st
 st.set_page_config(page_title="러닝 코치", page_icon="🏃", layout="wide")
 
 RACES = {"5K": 5.0, "10K": 10.0, "하프마라톤": 21.0975, "풀마라톤": 42.195}
+VDOT_MIN, VDOT_MAX = 20.0, 85.0   # 훈련계획에 쓸 수 있는 VDOT 범위
 RUN_TYPES = ["Easy", "Long", "Tempo", "Interval", "Race"]
 REQUIRED_COLS = ["date", "distance_km", "duration_min"]
 
@@ -348,7 +349,10 @@ def page_predict():
         st.metric("나의 VDOT", f"{vdot:.1f}", help="Daniels의 '유효 VO₂max'. 높을수록 지구력이 좋다는 뜻입니다.")
         level = ("입문" if vdot < 35 else "중급" if vdot < 45 else "상급" if vdot < 55 else "엘리트급")
         st.write(f"수준: **{level}** · 기준 페이스 {fmt_pace(pace)}")
-        if st.button("💾 이 VDOT 저장 (훈련계획에 사용)", type="primary"):
+        if not VDOT_MIN <= vdot <= VDOT_MAX:
+            st.warning(f"VDOT {vdot:.1f}는 이 앱의 훈련계획 범위({VDOT_MIN:.0f}~{VDOT_MAX:.0f}) 밖이라 저장할 수 없어요. "
+                       "예측 기록은 참고용으로만 봐 주세요.")
+        elif st.button("💾 이 VDOT 저장 (훈련계획에 사용)", type="primary"):
             st.session_state.vdot = vdot
             st.session_state.vdot_source = f"기록 예측 ({race} {fmt_time(t)})"
             st.success("저장했어요! '훈련계획 생성기'에서 자동으로 사용됩니다.")
@@ -377,7 +381,9 @@ def page_predict():
     st.dataframe(tdf, hide_index=True, width="stretch")
 
     st.subheader("📈 VDOT가 오르면 기록은 얼마나 줄까?")
-    target = st.slider("목표 VDOT", float(max(20, round(vdot) - 5)), float(min(85, round(vdot) + 10)), float(round(vdot) + 3), 0.5)
+    lo = float(min(max(VDOT_MIN, round(vdot) - 5), VDOT_MAX - 5))
+    hi = float(max(min(VDOT_MAX, round(vdot) + 10), lo + 5))
+    target = st.slider("목표 VDOT", lo, hi, float(min(max(round(vdot) + 3, lo), hi)), 0.5)
     goal_race = st.selectbox("확인할 거리", list(RACES.keys()), index=2, key="goal_race")
     gd = RACES[goal_race]
     now_t, new_t = predict_time(vdot, gd), predict_time(target, gd)
@@ -427,7 +433,7 @@ def build_plan(goal, weeks, base_km, runs, vdot, start_date):
         else:
             prev = rows[-1]["주간거리(km)"] if rows else base_km / 1.1
             vol = min(peak_km, prev * 1.1)     # 10% 규칙
-        vol = round(vol, 1)
+        vol = math.floor(vol * 10) / 10        # 내림 처리해 반올림으로 10%를 넘지 않게 함
         is_recovery = ph != "테이퍼" and (w + 1) % 4 == 0
         long_km = round(min(vol * 0.32, gd * (0.75 if goal == "풀마라톤" else 1.2), 35), 1)
 
@@ -466,8 +472,9 @@ def page_plan():
         runs = c2.slider("주당 달리기 횟수", 3, 6, 4)
         start_date = c3.date_input("훈련 시작일", date.today())
         saved = st.session_state.vdot
-        vdot = c3.number_input("VDOT (기록 예측 페이지에서 저장한 값이 자동 입력됨)", 20.0, 85.0,
-                               float(round(saved, 1)) if saved else 40.0, 0.5)
+        default_vdot = float(min(max(round(saved, 1), VDOT_MIN), VDOT_MAX)) if saved else 40.0
+        vdot = c3.number_input("VDOT (기록 예측 페이지에서 저장한 값이 자동 입력됨)", VDOT_MIN, VDOT_MAX,
+                               default_vdot, 0.5)
         submitted = st.form_submit_button("📋 훈련계획 만들기", type="primary")
 
     if not saved:
@@ -506,7 +513,7 @@ def page_plan():
     with st.expander("계획을 만드는 규칙"):
         st.markdown(
             """
-- **10% 규칙**: 부상 예방을 위해 주간 거리는 전주 대비 최대 10%까지만 늘립니다.
+- **10% 규칙**: 부상 예방을 위해 주간 거리는 전주 대비 최대 10%까지만 늘립니다. (회복주 다음 주에 원래 수준으로 돌아가는 경우는 예외)
 - **회복주**: 4주마다 주간 거리를 20% 줄여 몸이 적응할 시간을 주고, 다음 주에는 회복 전 수준으로 돌아갑니다.
 - **최대 주간거리**: 목표 대회별 권장치와 '현재 주간거리 × 1.8' 중 작은 값으로 제한합니다.
 - **장거리런**: 주간 거리의 약 30%, 대회 거리에 따라 상한(최대 35km)을 둡니다.
@@ -675,7 +682,9 @@ def page_log():
             fig = px.scatter(cand, x="date", y="VDOT", color="type", title="기록별 VDOT (전력 질주가 아닌 기록은 낮게 나옴)")
             fig.update_layout(height=340)
             st.plotly_chart(fig, width="stretch")
-            if st.button("💾 이 VDOT 저장 (훈련계획에 사용)", type="primary", key="save_vdot_log"):
+            if not VDOT_MIN <= best["VDOT"] <= VDOT_MAX:
+                st.warning(f"추정 VDOT가 훈련계획 범위({VDOT_MIN:.0f}~{VDOT_MAX:.0f}) 밖이라 저장할 수 없어요.")
+            elif st.button("💾 이 VDOT 저장 (훈련계획에 사용)", type="primary", key="save_vdot_log"):
                 st.session_state.vdot = float(best["VDOT"])
                 st.session_state.vdot_source = f"기록 분석 ({best['date']:%m/%d} {best['distance_km']:.1f}km)"
                 st.success("저장했어요! '훈련계획 생성기'에서 자동으로 사용됩니다.")
